@@ -109,12 +109,18 @@ function buildCache(output) {
 
 async function loadModel() {
   tokenizer = await AutoTokenizer.from_pretrained(MODEL_ID);
+  const fileBytes = {};
   lm = await AutoModelForCausalLM.from_pretrained(MODEL_ID, {
-    dtype: 'fp32',   // decoder_model_merged.onnx — needed for cached path
+    dtype: 'fp32',
     device: 'webgpu',
     progress_callback: p => {
-      if (p.status === 'progress' && p.total)
-        setStatus(`Loading GPT-2 (117M params)  ${asciiBar(p.progress)}`);
+      if (p.status === 'progress' && p.total > 100_000) {
+        fileBytes[p.file ?? p.name ?? p.url ?? '?'] = { loaded: p.loaded, total: p.total };
+        const totLoaded = Object.values(fileBytes).reduce((s, f) => s + f.loaded, 0);
+        const totSize   = Object.values(fileBytes).reduce((s, f) => s + f.total,  0);
+        const pct = Math.min(99, totLoaded / totSize * 100);
+        setStatus(`Loading GPT-2 (117M params)  ${asciiBar(pct)}`);
+      }
     },
   });
 
@@ -145,7 +151,8 @@ async function loadModel() {
 
   modelReady = true;
   document.getElementById('btn-toggle').disabled = false;
-  setStatus(`Ready. Budget: ${BIT_BUDGET} bits. KV cache: ${useKVCache ? 'on ✓' : 'off'}.`);
+  st.kv = useKVCache;
+  renderStatus();
 
   initialState = {
     logits:       probe.logits,
@@ -211,9 +218,10 @@ function toCDF(logits) {
 
 // Each snapshot: state ready to predict token at `tokenCount`
 // i.e. logits = P(tokens[tokenCount] | tokens[0..tokenCount-1])
-let snapshots   = [];   // [{tokenCount, lo, hi, state}]
-let lastTokens  = [];   // token IDs from previous encode (without EOS)
-let passCounter = 0;    // total model forward passes this session
+let snapshots      = [];   // [{tokenCount, lo, hi, state}]
+let lastTokens     = [];   // token IDs from previous encode (without EOS)
+let passCounter    = 0;    // total model forward passes this session
+let encodeGen      = 0;    // incremented on each new encode; stale encodes bail out
 
 // Shared: compute bits cost of a token from its CDF entry
 function tokenBits(cdf, tid) {
@@ -222,6 +230,7 @@ function tokenBits(cdf, tid) {
 }
 
 async function liveEncode(text) {
+  const myGen = ++encodeGen;
   if (!text.trim()) { setOutput(''); setBitTable(''); return; }
 
   const bos = tokenizer.bos_token_id ?? 50256;
@@ -245,8 +254,10 @@ async function liveEncode(text) {
     const passesBefore = passCounter;
     let lo = 0n, hi = F52;
     for (let i = 0; i < allTokens.length; i++) {
-      setStatus(`Encoding ${i + 1} / ${allTokens.length} tokens…`);
+      st.encoding = { cur: i + 1, tot: allTokens.length, passes: passCounter - passesBefore, total: passCounter };
+      renderStatus();
       const state = await fullPass([bos, ...allTokens.slice(0, i)]);
+      if (myGen !== encodeGen) return;
       const cdf   = toCDF(state.logits);
       const tid   = allTokens[i];
       pushRow(cdf, tid);
@@ -258,7 +269,7 @@ async function liveEncode(text) {
     const deck = intToDeck((lo + hi) / 2n);
     setOutput(fmtDeck(deck));
     setBitTable(renderBitTable(bitRows, true));
-    setStatus(`Done. ${passCounter - passesBefore} passes this update · ${passCounter} total`);
+    st.encoding = null; renderStatus();
     return;
   }
 
@@ -286,9 +297,11 @@ async function liveEncode(text) {
 
   let { lo, hi, state } = base;
 
+  const kvPassesBefore = passCounter;
   for (let i = base.tokenCount; i < allTokens.length; i++) {
     const tid = allTokens[i];
-    setStatus(`Encoding ${i + 1} / ${allTokens.length} tokens…`);
+    st.encoding = { cur: i + 1, tot: allTokens.length, passes: passCounter - kvPassesBefore, total: passCounter };
+    renderStatus();
 
     const cdf = toCDF(state.logits);
     pushRow(cdf, tid);
@@ -300,6 +313,7 @@ async function liveEncode(text) {
 
     if (i < allTokens.length - 1) {
       state = await advance(tid, state);
+      if (myGen !== encodeGen) return;
       const nextDecoded = tokenizer.decode([allTokens[i + 1]]);
       if (nextDecoded.startsWith(' ') || nextDecoded.startsWith('\n'))
         snapshots.push({ tokenCount: i + 1, lo, hi, state, bitRows: [...bitRows] });
@@ -310,8 +324,7 @@ async function liveEncode(text) {
   const deck = intToDeck(n);
   setOutput(fmtDeck(deck));
   setBitTable(renderBitTable(bitRows, true));
-  const newPasses = allTokens.length - base.tokenCount;
-  setStatus(`Done. ${newPasses} new pass${newPasses !== 1 ? 'es' : ''} · ${passCounter} total (KV cache on)`);
+  st.encoding = null; renderStatus();
 }
 
 // ── Non-live decode ───────────────────────────────────────────────────────────
@@ -361,6 +374,17 @@ function setStatus(m)   { statusEl.textContent   = m; }
 function setOutput(m)   { outputEl.textContent   = m; }
 function setBitTable(m) { bitTableEl.textContent = m; }
 
+const st = { kv: false, encoding: null };
+function renderStatus() {
+  const parts = ['WebGPU: enabled', `KV cache: ${st.kv ? 'enabled' : 'disabled'}`];
+  if (st.encoding) {
+    const { cur, tot, passes, total } = st.encoding;
+    parts.push(`passes: ${passes}  total: ${total}`);
+    parts.push(`encoding: ${cur}/${tot}`);
+  }
+  statusEl.textContent = parts.join('  ');
+}
+
 function renderBitTable(rows, done) {
   if (!rows.length) return '';
   const W = 22;
@@ -388,6 +412,16 @@ function renderBitTable(rows, done) {
     return;
   }
 
+  if (navigator.storage?.estimate) {
+    const { usage, quota } = await navigator.storage.estimate();
+    const usedMB  = (usage  / 1024 / 1024).toFixed(0);
+    const quotaMB = (quota  / 1024 / 1024).toFixed(0);
+    const freeMB  = ((quota - usage) / 1024 / 1024).toFixed(0);
+    console.log(`[storage] used: ${usedMB}MB  quota: ${quotaMB}MB  free: ${freeMB}MB`);
+    if ((quota - usage) < 600 * 1024 * 1024)
+      console.warn(`[storage] Only ${freeMB}MB free — model (~500MB fp32) may fail to cache`);
+  }
+
   setStatus('Loading GPT-2 (117M params)  [░░░░░░░░░░░░░░░░░░░░░░░░]   0%');
   modelLoadPromise = loadModel().catch(e => {
     setStatus('Error loading model: ' + e.message);
@@ -412,7 +446,7 @@ function setMode(m) {
     setOutput(''); setBitTable('');
   }
   inputEl.value = '';
-  setStatus('');
+  if (modelReady) renderStatus(); else setStatus('');
 }
 
 toggleBtn.addEventListener('click', () => setMode(mode === 'encode' ? 'decode' : 'encode'));
@@ -427,13 +461,19 @@ document.getElementById('btn-clear-cache').addEventListener('click', async () =>
 
 let debounceTimer = null;
 
+function triggerEncode() {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(async () => {
+    if (!modelReady) await modelLoadPromise;
+    liveEncode(inputEl.value).catch(e => setStatus('Error: ' + e.message));
+  }, 350);
+}
+
+
 inputEl.addEventListener('input', () => {
   clearTimeout(debounceTimer);
   if (mode === 'encode') {
-    debounceTimer = setTimeout(async () => {
-      if (!modelReady) await modelLoadPromise;
-      liveEncode(inputEl.value).catch(e => setStatus('Error: ' + e.message));
-    }, 350);
+    triggerEncode();
   } else {
     // Decode: trigger when input looks like a full deck (52 cards)
     debounceTimer = setTimeout(async () => {
